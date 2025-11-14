@@ -1,114 +1,150 @@
-// routes/messages.js
 const express = require("express");
+const mongoose = require("mongoose");
 const Message = require("../models/Message");
 const Room = require("../models/Room");
 const { authMiddleware } = require("../middleware/auth");
 const { sendTelegram } = require("../utils/telegramClient");
 const { asyncHandler, AppError } = require("../middleware/errorHandler");
-const User = require("../models/User"); // We need User model for sender info
 
 const router = express.Router();
 
-/* ------------------------- GET MESSAGES BY ROOM ------------------------- */
+// --- Utility Functions ---
+
+/**
+ * 🔒 SECURITY: Centralized check to verify if the user is authorized for the room.
+ * @param {object} room - The Mongoose Room document (lean or not).
+ * @param {object} user - The authenticated user object (from req.user).
+ * @throws {AppError} if the user is not authorized.
+ */
+const checkRoomAuthorization = (room, user) => {
+  const userId = user._id;
+  const { role } = user;
+
+  const isMember = room.members?.some((m) => m.equals(userId));
+  const isOwner = room.createdBy?.equals(userId);
+  const isSuperAdminOwner = room.superAdminId?.equals(userId);
+
+  // Rule 1: SuperAdmin must be the direct superAdmin owner of the room
+  if (role === "superadmin" && !isSuperAdminOwner) {
+    throw new AppError("Forbidden: SuperAdmin does not own this room", 403);
+  }
+
+  // Rule 2: Admin must be the direct creator/owner of the room
+  if (role === "admin" && !isOwner) {
+    throw new AppError("Forbidden: Admin does not own this room", 403);
+  }
+
+  // Rule 3: User must be a member of the room
+  if (role === "user" && !isMember) {
+    throw new AppError("Forbidden: Not a member of this room", 403);
+  }
+
+  // Allow if SuperAdmin or Admin owns it, or if User is a member
+};
+
+/* ---------------------------------------------------------------------- */
+/* ---------------------- 📥 GET MESSAGES BY ROOM ----------------------- */
+/* ---------------------------------------------------------------------- */
+
+// @route   GET /api/messages/:roomId
+// @desc    Retrieve all messages for a specific room.
 router.get(
   "/:roomId",
   authMiddleware,
   asyncHandler(async (req, res) => {
     const { roomId } = req.params;
-    const { _id: userId, role } = req.user;
+    const user = req.user;
 
     const room = await Room.findById(roomId).lean();
     if (!room) throw new AppError("Room not found", 404);
 
-    // 🔒 SECURITY (Critical):
-    // Added a check to ensure the user is authorized to see this room.
-    const isMember = room.members.some((m) => m.equals(userId));
-    const isAdmin = room.createdBy.equals(userId);
-    const isSuperAdmin = room.superAdminId.equals(userId);
+    // 🔒 Centralized Security Check
+    checkRoomAuthorization(room, user);
 
-    if (role === "user" && !isMember) {
-      throw new AppError("Forbidden: Not a member of this room", 403);
-    }
-    if (role === "admin" && !isAdmin) {
-      throw new AppError("Forbidden: You do not own this room", 403);
-    }
-    if (role === "superadmin" && !isSuperAdmin) {
-      throw new AppError("Forbidden: You do not have access to this room", 403);
-    }
-    // --- End Security Fix ---
-
+    // Fetch messages
     const msgs = await Message.find({ roomId })
-      .populate("sender", "firstName lastName role photoURL") // NOTE: Populate sender info
+      .populate("sender", "firstName lastName role photoURL")
       .sort({ createdAt: 1 })
       .lean();
+
     res.json({ success: true, messages: msgs });
   })
 );
 
-/* --------------------------- POST NEW MESSAGE --------------------------- */
+/* ---------------------------------------------------------------------- */
+/* ----------------------- 📤 POST NEW MESSAGE -------------------------- */
+/* ---------------------------------------------------------------------- */
+
+// @route   POST /api/messages
+// @desc    Create a new message, save to DB, and send via Socket.io/Telegram.
 router.post(
   "/",
   authMiddleware,
   asyncHandler(async (req, res) => {
     const { roomId, text } = req.body;
-    const user = req.user; // We already have the authenticated user
+    const user = req.user;
 
-    const room = await Room.findById(roomId);
+    // Ensure required fields are present
+    if (!roomId || !text)
+      throw new AppError("Room ID and text are required", 400);
+
+    const room = await Room.findById(roomId)
+      .select("createdBy telegramChatId superAdminId members")
+      .lean();
     if (!room) throw new AppError("Room not found", 404);
 
-    // ⚡ PERFORMANCE: Validation logic moved here from Message.pre('save')
-    if (user.role === "user" && !room.members.some((m) => m.equals(user._id))) {
-      throw new AppError("User not a member of this room", 403);
-    }
-    // Add similar checks for admin/superadmin if they aren't owners
-    if (user.role === "admin" && !room.createdBy.equals(user._id)) {
-      throw new AppError("Admin does not own this room", 403);
-    }
-    // --- End Performance Fix ---
+    // 🔒 Centralized Security Check (Permission to SEND to room)
+    checkRoomAuthorization(room, user);
 
-    const msg = await Message.create({
+    // 1. Create message in DB
+    let msg = await Message.create({
       roomId,
-      sender: user.id,
+      sender: user._id, // Use _id for Mongoose
       senderType: "app",
       text,
       from: "web",
       status: "sent",
-      syncedTo: ["web"], // 'pre' hook will no longer add this
+      syncedTo: ["web"],
     });
 
+    // 2. Telegram Synchronization (Fire and Forget)
     try {
-      // NOTE: We send to Telegram via the admin who *created* the room
+      // Use the room's owner (createdBy) to determine which admin's Telegram client to use
       await sendTelegram(room.createdBy, room.telegramChatId, text);
+
+      // 💡 Update message status asynchronously
       msg.syncedTo.push("telegram");
       msg.status = "delivered";
       await msg.save();
     } catch (e) {
-      console.error("Telegram send error:", e.message);
-      // NOTE: The message is still saved, just not synced.
+      console.error(`Telegram send error for room ${roomId}:`, e.message);
+      // NOTE: The message remains saved with status 'sent'.
     }
 
+    // 3. Socket.io Real-time Broadcast
     const io = req.app.get("io");
 
-    // 📡 SOCKET: Standardized payload. Send all necessary info to the client.
-    const senderPayload = {
-      _id: user._id,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      role: user.role,
-    };
-
+    // 📡 Prepare consistent payload (populate sender data from req.user)
     const messagePayload = {
       _id: msg._id,
       roomId: msg.roomId,
       text: msg.text,
       from: "web",
-      createdAt: msg.createdAt, // NOTE: Send timestamp
-      sender: senderPayload,
+      createdAt: msg.createdAt,
+      status: msg.status,
+      sender: {
+        _id: user._id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        role: user.role,
+        // Add photoURL if available on req.user
+      },
     };
 
     io.to(String(roomId)).emit("message:new", messagePayload);
 
-    res.json({ success: true, id: msg._id, message: messagePayload });
+    // 4. Send HTTP Response
+    res.status(201).json({ success: true, message: messagePayload });
   })
 );
 
