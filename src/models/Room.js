@@ -1,175 +1,58 @@
 const mongoose = require("mongoose");
-const validator = require("validator");
-const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
 
-const userSchema = new mongoose.Schema(
+const roomSchema = new mongoose.Schema(
   {
-    // --- Core Identification and Contact ---
-    firstName: {
+    name: {
       type: String,
-      required: [true, "First name is required"],
+      required: [true, "Room name is required."],
       trim: true,
       minlength: 3,
-      maxlength: 30,
     },
-    lastName: {
+    description: {
       type: String,
-      trim: true,
       default: "",
-    },
-    email: {
-      type: String,
-      required: [true, "Email is required"],
-      unique: true,
-      lowercase: true,
       trim: true,
-      validate: {
-        validator: (v) => validator.isEmail(v),
-        message: "Please enter a valid email address.",
-      },
     },
-    password: {
+    telegramChatId: {
+      // Unique ID of the corresponding Telegram group/channel
       type: String,
-      required: [true, "Password is required"],
-      minlength: [6, "Password must be at least 6 characters long"],
-      select: false, // SECURITY: Prevents password from being returned in API responses by default.
-    },
-    phone: {
-      type: String,
+      required: [
+        true,
+        "Telegram chat ID is required for room synchronization.",
+      ],
       unique: true,
-      sparse: true,
-      validate: {
-        validator: (v) =>
-          v === undefined ||
-          v === null ||
-          validator.isMobilePhone(v, "any", { strictMode: false }),
-        message: (props) => `${props.value} is not a valid phone number.`,
-      },
     },
-    // --- Authorization and Status ---
-    role: {
-      type: String,
-      enum: ["superadmin", "admin", "user"],
-      default: "user",
-      index: true,
-    },
-    status: {
-      type: String,
-      enum: ["pending", "active", "blocked"],
-      default: "active",
-    },
-
-    // --- Hierarchy Fields (Multi-Tenant Logic) ---
+    // --- Room Ownership/Hierarchy ---
     createdBy: {
-      // Links the creator (SuperAdmin creates Admin; Admin/SuperAdmin creates User)
+      // The Admin who created and manages this room
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true, // A room must have an owner
+      index: true,
+    },
+    superAdminId: {
+      // The SuperAdmin overseeing the 'createdBy' Admin (for hierarchy filtering)
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       index: true,
     },
-    adminId: {
-      // The Admin who manages this 'user' role account
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
-      index: true,
-      default: null,
-    },
-
-    // --- Telegram Integration Fields ---
-    telegramUserId: {
-      // User's ID for receiving messages/notifications
-      type: String,
-      unique: true,
-      sparse: true,
-    },
-    stringSession: {
-      // Telegram session or bot token (Only for 'admin' role to send messages)
-      type: String,
-      select: false, // SECURITY: Keep session data hidden
-    },
-    telegramVerified: {
-      type: Boolean,
-      default: false,
-    },
-
-    // --- Chat Rooms ---
-    rooms: [
+    // --- Members ---
+    members: [
       {
         type: mongoose.Schema.Types.ObjectId,
-        ref: "Room",
+        ref: "User",
       },
     ],
-
-    // --- Profile ---
-    photoURL: {
-      type: String,
-      default: "https://placehold.co/150x150/505050/ffffff?text=U",
-    },
   },
   {
     timestamps: true,
-    // Configures Mongoose to include virtual fields in JSON/Object output
+    // Ensure virtuals are included when converting to JSON/Object
     toJSON: { virtuals: true },
     toObject: { virtuals: true },
   }
 );
 
-// ------------------------------------------------------------------
-//                         Mongoose Hooks (PRE-SAVE)
-// ------------------------------------------------------------------
+// Index for efficient lookup based on the Admin creator or Telegram ID
+roomSchema.index({ createdBy: 1, telegramChatId: 1 });
 
-userSchema.pre("save", async function (next) {
-  const user = this;
-
-  // 1. Password Hashing: Only hash if the password field is new or modified
-  if (user.isModified("password")) {
-    user.password = await bcrypt.hash(user.password, 10);
-  }
-
-  // 2. Role-Based Validation: Enforce 'user' role must be managed by an Admin
-  if (user.role === "user" && !user.adminId) {
-    if (user.isNew || user.isModified("adminId")) {
-      return next(new Error("A 'user' role must be managed by an 'adminId'."));
-    }
-  }
-
-  next();
-});
-
-// ------------------------------------------------------------------
-//                             Schema Methods
-// ------------------------------------------------------------------
-
-/**
- * Method to compare a plain text password with the stored hash.
- */
-userSchema.methods.comparePassword = async function (plainPassword) {
-  return await bcrypt.compare(plainPassword, this.password);
-};
-
-/**
- * Method to generate a JSON Web Token (JWT).
- */
-userSchema.methods.getJWT = function () {
-  const token = jwt.sign(
-    { id: this._id, role: this.role },
-    process.env.JWT_SECRET,
-    {
-      expiresIn: "7d",
-    }
-  );
-  return token;
-};
-
-// ------------------------------------------------------------------
-//                             Virtuals
-// ------------------------------------------------------------------
-
-/**
- * Virtual field to combine first and last name for easy display.
- */
-userSchema.virtual("fullName").get(function () {
-  return `${this.firstName} ${this.lastName}`;
-});
-
-module.exports = mongoose.model("User", userSchema);
+module.exports = mongoose.model("Room", roomSchema);
